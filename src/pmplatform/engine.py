@@ -32,7 +32,7 @@ class InstrumentBook:
     def apply(self, event: Event):
         cursor_key = f"{event.source_topic}:{event.source_partition}"
         cursor = [event.source_offset, event.subevent_index]
-        if cursor <= self.highwater.get(cursor_key, [-1, -1]):
+        if (previous := self.highwater.get(cursor_key)) is not None and cursor <= previous:
             return None, []
         if event.connection_epoch < self.epoch:
             return None, [{"reason": "old_epoch", "event_id": event.event_id, "key": event.key}]
@@ -49,6 +49,7 @@ class InstrumentBook:
             violations.append({"reason": "receive_time_regression", "event_id": event.event_id, "key": event.key})
         if event.venue_ts_ns is not None and self.venue_ts_ns is not None and event.venue_ts_ns < self.venue_ts_ns:
             violations.append({"reason": "venue_time_regression", "event_id": event.event_id, "key": event.key})
+        time_regression = bool(violations)
         self.highwater[cursor_key] = cursor
         self.recv_ts_ns = event.recv_ts_ns
         self.last_event_id = event.event_id
@@ -81,16 +82,18 @@ class InstrumentBook:
                 elif event.status == "untrack":
                     self.status = "untracked"
             if self.status == "live":
-                for expected, actual, empty in ((event.expected_bid_e4, self.book.best_bid(), 0),
-                                                 (event.expected_ask_e4, self.book.best_ask(), 10_000)):
-                    if expected is not None and expected != (actual if actual is not None else empty):
+                if event.expected_bid_e4 is not None and event.expected_bid_e4 != (self.book.best_bid() or 0):
+                    raise ValueError("reported_top_mismatch")
+                if event.expected_ask_e4 is not None:
+                    ask = self.book.best_ask()
+                    if event.expected_ask_e4 != (ask if ask is not None else 10_000):
                         raise ValueError("reported_top_mismatch")
         except (ValueError, OverflowError) as error:
             if self.status != "closed":
                 self.status = "stale"
             self.continuity = "broken"
             violations.append({"reason": str(error), "event_id": event.event_id, "key": event.key})
-        if any(v["reason"] in ("receive_time_regression", "venue_time_regression") for v in violations):
+        if time_regression:
             if self.status != "closed":
                 self.status = "stale"
             self.continuity = "broken"
@@ -128,7 +131,10 @@ class BookEngine:
         self.books: dict[str, InstrumentBook] = {}
 
     def apply(self, event):
-        return self.books.setdefault(event.key, InstrumentBook()).apply(event)
+        key = event.key
+        if key not in self.books:
+            self.books[key] = InstrumentBook()
+        return self.books[key].apply(event)
 
     def stage(self, events):
         working = BookEngine()
@@ -137,7 +143,7 @@ class BookEngine:
             working.books[key] = self.books[key].clone() if key in self.books else InstrumentBook()
         states, violations = [], []
         for event in events:
-            state, errors = working.apply(event)
+            state, errors = working.books[event.key].apply(event)
             if state is not None:
                 states.append(state)
             violations.extend(errors)

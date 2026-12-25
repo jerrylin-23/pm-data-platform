@@ -188,7 +188,7 @@ def run_normalizer(bootstrap, worker_id="normalizer-1", stop=None):
             messages = messages_batch(client)
             if not messages:
                 continue
-            staged = {key: n.clone() for key, n in normalizers.items()}
+            staged = normalizers.copy()
             outputs = []
             for message in messages:
                 key = f"{message.topic()}:{message.partition()}"

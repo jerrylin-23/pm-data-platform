@@ -30,3 +30,15 @@ def test_inverted_pair_uses_opposite_quote_sides(event):
     alerts = detector.apply(b)
     assert alerts[0]["buy_quote"] == "test:b"
     assert alerts[0]["ask_e4"] == 3000
+
+
+def test_pair_index_preserves_configuration_order_on_either_side(event):
+    a, b = pair_states(event)
+    detector = GapDetector([Pair("first", "test:b", "test:a"), Pair("other", "test:x", "test:y"),
+                            Pair("last", "test:a", "test:b")])
+    assert detector.apply(a) == []
+    alerts = detector.apply(b)
+    assert [alert["pair"] for alert in alerts] == ["first", "last"]
+    repeated = detector.apply(a)
+    assert [alert["pair"] for alert in repeated] == ["first", "last"]
+    assert [alert["config_sha256"] for alert in repeated] == [alert["config_sha256"] for alert in alerts]

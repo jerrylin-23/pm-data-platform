@@ -1,4 +1,5 @@
 #include "book.hpp"
+#include <memory>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 namespace py = pybind11;
@@ -19,5 +20,5 @@ PYBIND11_MODULE(_book, m) {
         .def("best_ask", &pm::Book::best_ask)
         .def("quantity", &pm::Book::quantity)
         .def("depth", &pm::Book::depth, py::arg("side"), py::arg("count") = 10)
-        .def("clone", [](const pm::Book& b) { return pm::Book(b); });
+        .def("clone", [](const pm::Book& b) { return std::make_unique<pm::Book>(b); });
 }

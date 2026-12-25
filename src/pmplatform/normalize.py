@@ -1,7 +1,6 @@
 """Venue-specific translation. Downstream book logic uses only generic events."""
 import json
 from collections import defaultdict
-from copy import deepcopy
 
 from .model import Event, Level, RawRecord, parse_ns, scaled
 
@@ -21,16 +20,17 @@ class Normalizer:
         self.captures: dict[str, int] = {}
 
     def clone(self):
-        return deepcopy(self)
+        return self.restore(vars(self))
 
     def checkpoint(self):
-        return {"sequences": self.sequences.copy(), "members": deepcopy(self.members), "captures": self.captures.copy()}
+        return {"sequences": self.sequences.copy(), "members": {k: v.copy() for k, v in self.members.items()},
+                "captures": self.captures.copy()}
 
     @classmethod
     def restore(cls, data):
         result = cls()
         result.sequences = data["sequences"].copy()
-        result.members = deepcopy(data["members"])
+        result.members = {k: v.copy() for k, v in data["members"].items()}
         result.captures = data.get("captures", {}).copy()
         return result
 
@@ -46,13 +46,13 @@ class Normalizer:
                 raise ValueError("message_object_required")
             if "_control" in message:
                 for instrument in sorted(raw.instruments):
-                    events.append(self._event(raw, instrument, "control", status=message["_control"]))
+                    self._emit(events, raw, instrument, "control", status=message["_control"])
             elif raw.venue == "polymarket":
-                events.extend(self._polymarket(raw, message))
+                self._polymarket(raw, message, events)
             else:
-                events.extend(self._kalshi(raw, message))
+                self._kalshi(raw, message, events)
         self.captures[capture_scope] = raw.counter
-        return [event.model_copy(update={"subevent_index": i}) for i, event in enumerate(events)]
+        return events
 
     def apply_safe(self, raw):
         candidate = self.clone()
@@ -62,29 +62,31 @@ class Normalizer:
             violation = {"reason": "parser_error", "error_type": type(error).__name__,
                          "source_topic": raw.topic, "source_partition": raw.partition,
                          "source_offset": raw.offset, "recv_ts_ns": raw.recv_ts_ns}
-            controls = [self._event(raw, asset, "control", status="parser_error", continuity="broken")
-                        .model_copy(update={"subevent_index": i}) for i, asset in enumerate(sorted(raw.instruments))]
+            controls = []
+            for asset in sorted(raw.instruments):
+                self._emit(controls, raw, asset, "control", status="parser_error", continuity="broken")
             return self, controls, [violation]
 
-    def _event(self, raw, instrument, kind, **extra):
+    @staticmethod
+    def _emit(events, raw, instrument, kind, **extra):
         metadata = raw.instruments.get(instrument, {})
-        return Event(
+        events.append(Event(
             venue=raw.venue, data_origin=raw.data_origin, market_id=str(metadata.get("market_id", instrument)),
             instrument_id=instrument, outcome=metadata.get("outcome", "yes"), event_kind=kind,
             source_topic=raw.topic, source_partition=raw.partition, source_offset=raw.offset,
-            subevent_index=0, connection_epoch=raw.connection_epoch, connection_counter=raw.counter,
+            subevent_index=len(events), connection_epoch=raw.connection_epoch, connection_counter=raw.counter,
             recv_ts_ns=raw.recv_ts_ns, **extra,
-        )
+        ))
 
-    def _polymarket(self, raw, message):
+    def _polymarket(self, raw, message, events):
         kind = message.get("event_type")
         instrument = str(message.get("asset_id", ""))
         ts = timestamp_ms(message.get("timestamp"))
         if kind == "book":
             levels = [Level(side=side, price_e4=scaled(level["price"], 4), size_e6=scaled(level["size"], 6))
                       for side, field in (("bid", "bids"), ("ask", "asks")) for level in message[field]]
-            return [self._event(raw, instrument, "snapshot", levels=levels, venue_ts_ns=ts)]
-        if kind == "price_change":
+            self._emit(events, raw, instrument, "snapshot", levels=levels, venue_ts_ns=ts)
+        elif kind == "price_change":
             groups = defaultdict(dict)
             expected = {}
             for change in message["price_changes"]:
@@ -97,52 +99,53 @@ class Normalizer:
                     side=side, price_e4=price, size_e6=scaled(change["size"], 6))
                 expected[instrument] = (optional_price(change.get("best_bid")),
                                         optional_price(change.get("best_ask")))
-            return [self._event(raw, asset, "delta", levels=list(groups[asset].values()),
-                                venue_ts_ns=ts, expected_bid_e4=expected[asset][0],
-                                expected_ask_e4=expected[asset][1]) for asset in sorted(groups)]
-        if kind == "last_trade_price":
-            return [self._event(raw, instrument, "trade", trade_price_e4=scaled(message["price"], 4),
-                                trade_size_e6=None if message.get("size") is None
-                                else scaled(message["size"], 6), venue_ts_ns=ts)]
-        if kind == "market_resolved":
-            return [self._event(raw, str(asset), "status", status="closed", venue_ts_ns=ts)
-                    for asset in message.get("assets_ids", message.get("asset_ids", []))]
-        if kind == "tick_size_change":
-            return [self._event(raw, instrument, "control", status="metadata_changed", venue_ts_ns=ts)]
-        if kind == "best_bid_ask":
-            # This notification can precede its depth delta. Validate tops inside price_change instead.
-            return []
-        return []
+            for asset in sorted(groups):
+                bid, ask = expected[asset]
+                self._emit(events, raw, asset, "delta", levels=list(groups[asset].values()),
+                           venue_ts_ns=ts, expected_bid_e4=bid, expected_ask_e4=ask)
+        elif kind == "last_trade_price":
+            self._emit(events, raw, instrument, "trade", trade_price_e4=scaled(message["price"], 4),
+                       trade_size_e6=None if message.get("size") is None else scaled(message["size"], 6),
+                       venue_ts_ns=ts)
+        elif kind == "market_resolved":
+            for asset in message.get("assets_ids", message.get("asset_ids", [])):
+                self._emit(events, raw, str(asset), "status", status="closed", venue_ts_ns=ts)
+        elif kind == "tick_size_change":
+            self._emit(events, raw, instrument, "control", status="metadata_changed", venue_ts_ns=ts)
+        # best_bid_ask can precede its depth delta. Only validate tops in price_change.
 
-    def _kalshi(self, raw, message):
+    def _kalshi(self, raw, message, events):
         kind = message.get("type")
         if kind not in ("orderbook_snapshot", "orderbook_delta", "trade", "ok", "unsubscribed"):
-            return []
+            return
         data = message.get("msg", {})
         instrument = data.get("market_ticker", "")
         sid = str(message.get("sid", ""))
         scope = f"{raw.connection_id}:{raw.connection_epoch}:{sid}"
         seq = message.get("seq")
-        events = []
         continuity = "unverified"
         if kind != "trade" and seq is not None:
             if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
                 raise ValueError("invalid_sequence")
             old = self.sequences.get(scope)
-            members = sorted(set(self.members.get(scope, [])) | set(raw.instruments) | ({instrument} if instrument else set()))
-            self.members[scope] = members
-            if old is not None and seq <= old:
-                return [self._event(raw, asset, "control", status="sequence_regression",
-                                    continuity="broken", subscription_id=sid, venue_seq=seq)
-                        for asset in members]
+            members = set(self.members.get(scope, ()))
+            previous_size = len(members)
+            members.update(raw.instruments)
+            if instrument:
+                members.add(instrument)
+            if len(members) != previous_size or scope not in self.members:
+                self.members[scope] = sorted(members)
             if old is not None and seq != old + 1:
-                events.extend(self._event(raw, asset, "control", status="sequence_gap",
-                                          continuity="broken", subscription_id=sid, venue_seq=seq)
-                              for asset in members)
+                status = "sequence_regression" if seq <= old else "sequence_gap"
+                for asset in self.members[scope]:
+                    self._emit(events, raw, asset, "control", status=status, continuity="broken",
+                               subscription_id=sid, venue_seq=seq)
+                if seq <= old:
+                    return
             self.sequences[scope] = seq
             continuity = "checked"
         if kind in ("ok", "unsubscribed"):
-            return events
+            return
         if data.get("ts_ms") is not None:
             ts = timestamp_ms(data["ts_ms"])
         elif data.get("ts"):
@@ -157,7 +160,7 @@ class Normalizer:
                     p = scaled(price, 4)
                     levels.append(Level(side=side, price_e4=p if side == "bid" else 10_000 - p,
                                         size_e6=scaled(quantity, 6)))
-            events.append(self._event(raw, instrument, "snapshot", levels=levels, **common))
+            self._emit(events, raw, instrument, "snapshot", levels=levels, **common)
         elif kind == "orderbook_delta":
             if data["side"] not in ("yes", "no"):
                 raise ValueError("invalid_side")
@@ -165,8 +168,7 @@ class Normalizer:
             price = scaled(data["price_dollars"], 4)
             level = Level(side=side, price_e4=price if side == "bid" else 10_000 - price,
                           size_e6=scaled(data["delta_fp"], 6), operation="ADD_SIZE")
-            events.append(self._event(raw, instrument, "delta", levels=[level], **common))
+            self._emit(events, raw, instrument, "delta", levels=[level], **common)
         else:
-            events.append(self._event(raw, instrument, "trade", trade_price_e4=scaled(data["yes_price_dollars"], 4),
-                                      trade_size_e6=scaled(data["count_fp"], 6), **common))
-        return events
+            self._emit(events, raw, instrument, "trade", trade_price_e4=scaled(data["yes_price_dollars"], 4),
+                       trade_size_e6=scaled(data["count_fp"], 6), **common)

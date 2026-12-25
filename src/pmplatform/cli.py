@@ -19,9 +19,9 @@ def source_events(args):
     archive = Archive(args.archive)
     try:
         if getattr(args, "raw", False):
-            records = [RawRecord.model_validate(data) for data in archive.rows("raw")]
+            records = (RawRecord.model_validate(data) for data in archive.rows("raw"))
             return list(normalized_raw(records)), {}
-        events = [Event.model_validate(data) for data in archive.rows("events")]
+        events = (Event.model_validate(data) for data in archive.rows("events"))
         return list(merge_partitions(events)), {}
     finally:
         archive.close()
@@ -230,10 +230,11 @@ def main():
                 raw_added, events_added = archive.append("raw", records), archive.append("events", events)
             finally:
                 archive.close()
-            (root / "raw.jsonl").write_bytes(b"".join(canonical(r.model_dump(mode="json")) + b"\n" for r in records))
-            (root / "book.state.jsonl").write_bytes(result.output)
+            with (root / "raw.jsonl").open("wb") as stream:
+                stream.writelines(canonical(r.model_dump(mode="json")) + b"\n" for r in records)
+            digest = result.write(root / "book.state.jsonl")
             summary = {"data_origin": "synthetic", "raw_rows": len(records), "events": len(events),
-                       "book_state_sha256": result.sha256, "raw_rows_added": raw_added, "event_rows_added": events_added}
+                       "book_state_sha256": digest, "raw_rows_added": raw_added, "event_rows_added": events_added}
             (root / "manifest.json").write_bytes(canonical(summary) + b"\n")
             output(summary)
         elif args.command == "replay":
@@ -241,8 +242,8 @@ def main():
             result = replay(events, parse_ns(args.start), parse_ns(args.end), args.speed, checkpoint)
             path = Path(args.out)
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(result.output)
-            output({"states": len(result.states), "sha256": result.sha256, "violations": len(result.violations), "out": str(path)})
+            digest = result.write(path)
+            output({"states": len(result.states), "sha256": digest, "violations": len(result.violations), "out": str(path)})
         elif args.command == "export":
             from .exporter import export_events
             events, checkpoint = source_events(args)

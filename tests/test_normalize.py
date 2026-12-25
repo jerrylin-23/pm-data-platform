@@ -93,3 +93,27 @@ def test_reported_top_in_depth_delta_still_detects_mismatch():
     state, errors = engine.apply(normalizer.apply(raw(delta, offset=1))[0])
     assert state["status"] == "stale"
     assert [error["reason"] for error in errors] == ["reported_top_mismatch"]
+
+
+def test_sequence_controls_share_frame_indices_and_failed_frame_rolls_back():
+    normalizer = Normalizer()
+    ok = {"type": "ok", "sid": 1, "seq": 1}
+    normalizer.apply(raw(ok, "kalshi", instruments={"B": {}}))
+    before = normalizer.checkpoint()
+    gap = {**ok, "seq": 3}
+    regression = {**ok, "seq": 2}
+    frame = raw([gap, regression], "kalshi", 1, instruments={"B": {}, "A": {}})
+    candidate, events, errors = normalizer.apply_safe(frame)
+    assert not errors
+    assert [(e.subevent_index, e.instrument_id, e.status) for e in events] == [
+        (0, "A", "sequence_gap"), (1, "B", "sequence_gap"),
+        (2, "A", "sequence_regression"), (3, "B", "sequence_regression")]
+    assert candidate.sequences == {"connection:1:1": 3}
+    assert normalizer.checkpoint() == before
+
+    invalid = raw([gap, None], "kalshi", 1, instruments=frame.instruments)
+    restored, controls, errors = normalizer.apply_safe(invalid)
+    assert errors[0]["reason"] == "parser_error"
+    assert restored.checkpoint() == before
+    assert [(e.subevent_index, e.instrument_id, e.status) for e in controls] == [
+        (0, "A", "parser_error"), (1, "B", "parser_error")]

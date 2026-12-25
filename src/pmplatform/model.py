@@ -15,9 +15,11 @@ def scaled(value: str | int, decimals: int) -> int:
     if isinstance(value, bool) or not isinstance(value, (str, int)):
         raise ValueError("decimal_string_required")
     match = DECIMAL.fullmatch(str(value))
-    if not match or not any(match.groups()[1:]):
+    if not match:
         raise ValueError("invalid_decimal")
     sign, whole, fraction = match.groups()
+    if not whole and not fraction:
+        raise ValueError("invalid_decimal")
     fraction = (fraction or "").rstrip("0")
     if len(fraction) > decimals:
         raise ValueError("unsupported_precision")
@@ -30,8 +32,8 @@ def scaled(value: str | int, decimals: int) -> int:
 
 def decimal_text(value: int, decimals: int) -> str:
     sign = "-" if value < 0 else ""
-    value = abs(value)
-    return f"{sign}{value // 10**decimals}.{value % 10**decimals:0{decimals}d}"
+    whole, fraction = divmod(abs(value), 10**decimals)
+    return f"{sign}{whole}.{fraction:0{decimals}d}"
 
 
 def iso_ns(ns: int) -> str:

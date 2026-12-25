@@ -18,6 +18,11 @@ class Subscriptions:
         self.db.commit()
         self.maximum = maximum
 
+    @property
+    def version(self):
+        # data_version covers other connections, total_changes covers this connection.
+        return self.db.execute("PRAGMA data_version").fetchone()[0], self.db.total_changes
+
     def list(self):
         return [json.loads(row[0]) for row in self.db.execute(
             "SELECT payload FROM subscriptions WHERE action='track' ORDER BY key")]
@@ -27,14 +32,13 @@ class Subscriptions:
             raise ValueError("invalid_subscription_action")
         self.db.execute("BEGIN IMMEDIATE")
         try:
-            saved = self.list()
-            current = {(m["venue"], m["market_id"]) for m in saved}
             changes = []
             if action == "track":
-                current.update((m["venue"], m["market_id"]) for m in markets)
-                if len(current) > self.maximum:
-                    raise ValueError(f"Tracking limit is {self.maximum} markets.")
+                saved = self.list()
+                current = {(m["venue"], m["market_id"]) for m in saved}
                 replacements = {(m["venue"], m["market_id"]) for m in markets}
+                if len(current | replacements) > self.maximum:
+                    raise ValueError(f"Tracking limit is {self.maximum} markets.")
                 new_keys = {(m["venue"], m["instrument_id"]) for m in markets}
                 changes.extend((m, "untrack") for m in saved if (m["venue"], m["market_id"]) in replacements
                                and (m["venue"], m["instrument_id"]) not in new_keys)
@@ -77,7 +81,8 @@ class Subscriptions:
         with self.db:
             for key, market in records.items():
                 row = self.db.execute("SELECT payload FROM subscriptions WHERE key=?", (key,)).fetchone()
-                if row and json.loads(row[0])["added_at_ns"] > market["added_at_ns"]:
+                body = canonical(market).decode()
+                if row and (row[0] == body or json.loads(row[0])["added_at_ns"] > market["added_at_ns"]):
                     continue
                 self.db.execute("INSERT OR REPLACE INTO subscriptions VALUES (?, ?, ?, ?, ?)",
-                                (key, market["venue"], market["market_id"], market["action"], canonical(market).decode()))
+                                (key, market["venue"], market["market_id"], market["action"], body))

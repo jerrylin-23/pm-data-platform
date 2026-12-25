@@ -1,5 +1,4 @@
 import csv
-import hashlib
 import io
 from pathlib import Path
 
@@ -7,7 +6,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from .model import canonical, decimal_text, iso_ns
-from .replay import replay
+from .replay import file_sha256, replay
 
 EVENT_COLUMNS = ["event_id", "venue", "market_id", "instrument_id", "outcome", "event_kind", "batch_index",
                  "side", "operation", "price", "size", "recv_ts_ns", "recv_iso", "venue_ts_ns"]
@@ -49,7 +48,7 @@ def bars(events, interval_ns):
         price, size = event.trade_price_e4, event.trade_size_e6
         key = event.key, bucket
         if key not in result:
-            result[key] = [price, price, price, price, size, event]
+            result[key] = [price, price, price, price, size]
         else:
             row = result[key]
             row[1], row[2], row[3], row[4] = max(row[1], price), min(row[2], price), price, row[4] + size
@@ -64,16 +63,17 @@ def export_events(all_events, path, fmt, start=0, end=(1 << 63) - 1, venue=None,
     path = Path(path)
     if every_events < 1:
         raise ValueError("every_events_must_be_positive")
-    all_events = [e for e in all_events if (venue is None or e.venue == venue)
-                  and (market is None or e.market_id == market or e.instrument_id == market)]
+    filtered = (e for e in all_events if (venue is None or e.venue == venue)
+                and (market is None or e.market_id == market or e.instrument_id == market))
     checkpoint = {k: data for k, data in (checkpoint or {}).items()
                   if (venue is None or data["state"]["venue"] == venue)
                   and (market is None or market in (data["state"]["market_id"], data["state"]["instrument_id"]))}
-    result = replay(all_events, start, end, checkpoint=checkpoint)
+    result = replay(filtered, start, end, checkpoint=checkpoint)
     events = result.selected_events
     path.parent.mkdir(parents=True, exist_ok=True)
     if fmt == "jsonl":
-        path.write_bytes(b"".join(canonical(e.model_dump(mode="json")) + b"\n" for e in events))
+        with path.open("wb") as stream:
+            stream.writelines(canonical(e.model_dump(mode="json")) + b"\n" for e in events)
         rows = len(events)
     elif fmt in ("csv", "parquet"):
         flat = flat_events(events)
@@ -99,10 +99,11 @@ def export_events(all_events, path, fmt, start=0, end=(1 << 63) - 1, venue=None,
         for i, state in enumerate(result.states):
             if i % every_events or state["status"] != "live":
                 continue
+            recv_iso = iso_ns(state["recv_ts_ns"])
             for name, side in (("bids", "bid"), ("asks", "ask")):
                 for level, entry in enumerate(state[name], 1):
                     data.append({"event_id": state["event_id"], "instrument_id": state["instrument_id"],
-                                 "recv_ts_ns": state["recv_ts_ns"], "recv_iso": iso_ns(state["recv_ts_ns"]),
+                                 "recv_ts_ns": state["recv_ts_ns"], "recv_iso": recv_iso,
                                  "side": side, "level": level, "price": decimal_text(entry["price_e4"], 4),
                                  "size": decimal_text(entry["size_e6"], 6)})
         rows = len(data)
@@ -111,7 +112,7 @@ def export_events(all_events, path, fmt, start=0, end=(1 << 63) - 1, venue=None,
         raise ValueError("unsupported_export_format")
     manifest = {"schema_version": 1, "format": fmt, "venue": venue, "market": market,
                 "from_ns": start, "to_ns": end, "row_count": rows,
-                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "book_state_sha256": result.sha256,
+                "sha256": file_sha256(path), "book_state_sha256": result.sha256,
                 "initial_checkpoint": result.initial_checkpoint,
                 "bar_interval": interval if fmt == "ohlcv-csv" else None,
                 "every_events": every_events if fmt == "l2-csv" else None}

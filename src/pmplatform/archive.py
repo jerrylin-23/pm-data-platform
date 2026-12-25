@@ -1,5 +1,6 @@
 """Parquet files with a durable offset ledger and atomic file publication."""
 import hashlib
+import json
 import os
 import sqlite3
 from collections import defaultdict
@@ -43,11 +44,10 @@ class Archive:
                 topic, part, offset, sub = (f"md.events/{data['source_topic']}", data["source_partition"],
                                              data["source_offset"], data["subevent_index"])
             entries.append((kind, topic, part, offset, sub, data))
-        return self.write(entries)
+        return self.write(entries) if entries else 0
 
     def write(self, entries):
         self.db.execute("BEGIN IMMEDIATE")
-        count = 0
         try:
             groups = defaultdict(list)
             pending = {}
@@ -55,11 +55,14 @@ class Archive:
                 identity = (kind, topic, part, offset, sub)
                 body = canonical(data)
                 digest = hashlib.sha256(body).hexdigest()
-                row = self.db.execute(
-                    "SELECT payload_sha FROM records WHERE kind=? AND topic=? AND part=? AND off=? AND sub=?",
-                    identity).fetchone()
-                if row or identity in pending:
-                    existing = row[0] if row else pending[identity]
+                existing = pending.get(identity)
+                if existing is None:
+                    row = self.db.execute(
+                        "SELECT payload_sha FROM records WHERE kind=? AND topic=? AND part=? AND off=? AND sub=?",
+                        identity).fetchone()
+                    if row:
+                        existing = row[0]
+                if existing is not None:
                     if existing != digest:
                         raise ValueError("archive_offset_payload_conflict")
                     continue
@@ -68,8 +71,14 @@ class Archive:
                 groups[kind, data["venue"], hour].append((identity, data["recv_ts_ns"], body, digest))
             for (kind, venue, hour), rows in sorted(groups.items()):
                 rows.sort(key=lambda row: row[0])
-                digest = hashlib.sha256(b"\n".join(canonical(list(r[0])) + b":" + r[2] for r in rows)).hexdigest()
-                relative = Path(kind) / venue / hour / f"{digest}.parquet"
+                digest = hashlib.sha256()
+                for index, (identity, _, body, _) in enumerate(rows):
+                    if index:
+                        digest.update(b"\n")
+                    digest.update(canonical(list(identity)))
+                    digest.update(b":")
+                    digest.update(body)
+                relative = Path(kind) / venue / hour / f"{digest.hexdigest()}.parquet"
                 path = self.root / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 temporary = path.with_suffix(".tmp")
@@ -88,26 +97,25 @@ class Archive:
                     os.fsync(directory)
                 finally:
                     os.close(directory)
-                for identity, ts, _, body_sha in rows:
-                    self.db.execute("INSERT INTO records VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                                    (*identity, venue, ts, str(relative), body_sha))
-                    count += 1
+                filename = str(relative)
+                self.db.executemany("INSERT INTO records VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                    ((*identity, venue, ts, filename, body_sha) for identity, ts, _, body_sha in rows))
             self.db.commit()
         except BaseException:
             self.db.rollback()
             raise
-        return count
+        return len(pending)
 
     def rows(self, kind, venue=None):
-        import json
         query, params = "SELECT DISTINCT file FROM records WHERE kind=?", [kind]
         if venue:
             query += " AND venue=?"
             params.append(venue)
         files = [self.root / row[0] for row in self.db.execute(query + " ORDER BY file", params)]
         rows = []
+        columns = ["topic", "partition", "offset", "subindex", "payload_json"]
         for path in files:
-            rows.extend(pq.ParquetFile(path).read().to_pylist())
+            rows.extend(pq.ParquetFile(path).read(columns=columns).to_pylist())
         rows.sort(key=lambda r: (r["topic"], r["partition"], r["offset"], r["subindex"]))
         return [json.loads(row["payload_json"]) for row in rows]
 

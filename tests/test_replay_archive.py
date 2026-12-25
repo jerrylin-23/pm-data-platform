@@ -91,3 +91,30 @@ def test_ohlcv_loads_in_pandas_and_backtrader(tmp_path, event):
     cerebro = bt.Cerebro()
     cerebro.adddata(bt.feeds.PandasData(dataname=frame))
     assert cerebro.run()
+
+
+def test_merge_breaks_ties_by_partition_and_preserves_subevent_order(event):
+    first = event()
+    second = first.model_copy(update={"subevent_index": 1})
+    earlier = event(offset=1).model_copy(update={"recv_ts_ns": 0})
+    other = first.model_copy(update={"source_partition": 1})
+    assert list(merge_partitions([other, earlier, second, first])) == [first, second, earlier, other]
+
+
+def test_streamed_replay_matches_output_and_checksum(tmp_path, event):
+    path = tmp_path / "states.jsonl"
+    for events in (capture(event), []):
+        result = replay(events)
+        assert result.write(path) == result.sha256 == hashlib.sha256(result.output).hexdigest()
+        assert path.read_bytes() == result.output
+
+
+def test_archive_conflict_within_batch_rolls_back(tmp_path, event):
+    archive = Archive(tmp_path)
+    first = event()
+    with pytest.raises(ValueError, match="archive_offset_payload_conflict"):
+        archive.append("events", [first, first.model_copy(update={"recv_ts_ns": 0})])
+    assert archive.count("events") == 0
+    assert archive.append("events", [first, first]) == 1
+    assert archive.rows("events") == [first.model_dump(mode="json")]
+    archive.close()
