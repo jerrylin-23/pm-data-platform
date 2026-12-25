@@ -223,3 +223,28 @@ def test_resync_ignores_requests_from_previous_subscription(tmp_path):
     collector.request_resync("1", 100)
     assert collector.resync_keys == {"1"}
     collector.spool.close()
+
+
+def test_tracked_reloads_after_local_and_external_writes(tmp_path, monkeypatch):
+    from pmplatform.subscriptions import Subscriptions
+
+    runtime = Runtime(tmp_path)
+    external = Subscriptions(tmp_path / "subscriptions.sqlite")
+    market = {"venue": "polymarket", "market_id": "m", "instrument_id": "1"}
+    reads = []
+    load = runtime.subscriptions.list
+
+    def counted_list():
+        reads.append(1)
+        return load()
+
+    monkeypatch.setattr(runtime.subscriptions, "list", counted_list)
+    assert asyncio.run(runtime.tracked()) == []
+    assert asyncio.run(runtime.tracked()) == []
+    assert len(reads) == 1
+    saved = runtime.subscriptions.update([market])
+    assert asyncio.run(runtime.tracked()) == saved
+    external.remove("m")
+    assert asyncio.run(runtime.tracked()) == []
+    external.close()
+    asyncio.run(runtime.close())

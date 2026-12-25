@@ -1,4 +1,5 @@
 import hashlib
+from collections import defaultdict
 from dataclasses import dataclass
 
 import yaml
@@ -38,6 +39,11 @@ def quote(state, invert=False):
 class GapDetector:
     def __init__(self, pairs, stale_ns=15_000_000_000, snapshot_ns=120_000_000_000):
         self.pairs = pairs
+        self._by_key = defaultdict(list)
+        for pair in pairs:
+            digest = hashlib.sha256(canonical(vars(pair))).hexdigest()
+            for key in {pair.left, pair.right}:
+                self._by_key[key].append((pair, digest))
         self.stale_ns, self.snapshot_ns = stale_ns, snapshot_ns
         self.states = {}
 
@@ -45,9 +51,7 @@ class GapDetector:
         self.states[state["key"]] = state
         now = state["recv_ts_ns"]
         alerts = []
-        for pair in self.pairs:
-            if state["key"] not in (pair.left, pair.right):
-                continue
+        for pair, digest in self._by_key.get(state["key"], ()):
             left, right = self.states.get(pair.left), self.states.get(pair.right)
             if not left or not right:
                 continue
@@ -72,7 +76,7 @@ class GapDetector:
                          "book_versions": [left["version"], right["version"]],
                          "continuity": [left["continuity"], right["continuity"]],
                          "data_origin": [left["data_origin"], right["data_origin"]],
-                         "config_sha256": hashlib.sha256(canonical(vars(pair))).hexdigest(),
+                         "config_sha256": digest,
                          "invert_right": pair.invert_right}
                 alert["alert_id"] = hashlib.sha256(canonical(alert)).hexdigest()
                 alerts.append(alert)

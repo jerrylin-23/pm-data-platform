@@ -73,13 +73,9 @@ class Collector:
         try:
             while not self.stop.is_set():
                 markets = await self.markets()
-                instruments = {m["instrument_id"]: m for m in markets if m["venue"] == self.venue}
-                # Sorted chunks enforce the connection cap. Moved instruments receive a new snapshot.
-                shards = {}
-                for index, (asset, metadata) in enumerate(sorted(instruments.items())):
-                    shard = index // self.batch_size
-                    shards.setdefault(shard, {})[asset] = metadata
-                for shard in set(self.tasks) - set(shards):
+                instruments = {m["instrument_id"] for m in markets if m["venue"] == self.venue}
+                shards = range((len(instruments) + self.batch_size - 1) // self.batch_size)
+                for shard in self.tasks.keys() - shards:
                     self.tasks.pop(shard).cancel()
                 for shard in shards:
                     if shard not in self.tasks or self.tasks[shard].done():
@@ -116,11 +112,13 @@ class Collector:
                         markets = [m for m in await markets_provider() if m["venue"] == self.venue]
                         markets.sort(key=lambda m: m["instrument_id"])
                         desired = {m["instrument_id"]: m for m in markets[shard * self.batch_size:(shard + 1) * self.batch_size]}
-                        add, remove = set(desired) - set(subscribed), set(subscribed) - set(desired)
+                        add = desired.keys() - subscribed.keys()
+                        remove = sorted(subscribed.keys() - desired.keys())
+                        if remove:
+                            await record(canonical({"_control": "untrack"}), {a: subscribed[a] for a in remove})
                         if self.venue == "polymarket":
                             if remove:
-                                await record(canonical({"_control": "untrack"}), {a: subscribed[a] for a in sorted(remove)})
-                                await socket.send(json.dumps({"assets_ids": sorted(remove), "operation": "unsubscribe"}))
+                                await socket.send(json.dumps({"assets_ids": remove, "operation": "unsubscribe"}))
                             if add:
                                 frame = {"assets_ids": sorted(add), "custom_feature_enabled": True}
                                 frame["operation" if subscribed else "type"] = "subscribe" if subscribed else "market"
@@ -130,9 +128,7 @@ class Collector:
                                 self.subscription_started_ns.update({asset: time.time_ns() for asset in add})
                         elif add or remove:
                             if subscribed:
-                                if remove:
-                                    await record(canonical({"_control": "untrack"}), {a: subscribed[a] for a in sorted(remove)})
-                                subscribed = {a: m for a, m in subscribed.items() if a not in remove}
+                                subscribed = {a: m for a, m in subscribed.items() if a in desired}
                                 # Reconnect both channels together. Each channel has its own subscription ID.
                                 raise ValueError("subscription_membership_changed")
                             command_id += 1
@@ -143,7 +139,7 @@ class Collector:
                         if self.venue == "polymarket" and now - last_ping >= 10:
                             await socket.send("PING")
                             last_ping = now
-                        resync = bool(set(subscribed) & self.resync_keys) and now - last_snapshot >= 5
+                        resync = now - last_snapshot >= 5 and not self.resync_keys.isdisjoint(subscribed)
                         if subscribed and (resync or now - last_snapshot >= self.max_snapshot_age or now - last_data >= 15):
                             if now - last_data >= 15:
                                 await record(canonical({"_control": "timeout"}))
@@ -179,12 +175,12 @@ class Collector:
                 if subscribed:
                     with suppress(Exception):
                         remaining = {m["instrument_id"] for m in await markets_provider() if m["venue"] == self.venue}
-                        removed = set(subscribed) - remaining
+                        removed = subscribed.keys() - remaining
                         if removed:
                             await record(canonical({"_control": "untrack"}), {a: subscribed[a] for a in sorted(removed)})
-                        if set(subscribed) & remaining:
+                        if retained := subscribed.keys() & remaining:
                             await record(canonical({"_control": "disconnect"}),
-                                         {a: subscribed[a] for a in sorted(set(subscribed) & remaining)})
+                                         {a: subscribed[a] for a in sorted(retained)})
                 raise
             except Exception as error:
                 if subscribed:

@@ -1,4 +1,3 @@
-import json
 import sqlite3
 import time
 from pathlib import Path
@@ -15,6 +14,7 @@ class Spool:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute("CREATE TABLE IF NOT EXISTS frames (id INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT, sent INTEGER DEFAULT 0)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS pending_frames ON frames(id) WHERE sent=0")
         self.db.execute("CREATE TABLE IF NOT EXISTS epochs (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp INTEGER)")
         self.db.commit()
 
@@ -32,7 +32,7 @@ class Spool:
         return raw
 
     def pending(self, limit=100):
-        return [RawRecord.model_validate(json.loads(row[0])) for row in self.db.execute(
+        return [RawRecord.model_validate_json(row[0]) for row in self.db.execute(
             "SELECT payload FROM frames WHERE sent=0 ORDER BY id LIMIT ?", (limit,))]
 
     def acknowledge(self, offset):

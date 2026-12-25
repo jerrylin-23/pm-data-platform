@@ -46,9 +46,12 @@ class Runtime:
         self.detector = GapDetector(pairs)
         self.stop = asyncio.Event()
         self.collectors = []
+        self.seen_resync = set()
+        self._tracked_version = None
         self.tasks = []
         if not bootstrap:
-            for raw in merge_partitions([RawRecord.model_validate(data) for data in self.archive.rows("raw")], raw=True):
+            records = (RawRecord.model_validate(data) for data in self.archive.rows("raw"))
+            for raw in merge_partitions(records, raw=True):
                 self.process(raw, recovery=True)
 
     def process(self, raw, recovery=False):
@@ -67,20 +70,24 @@ class Runtime:
                 for collector in self.collectors:
                     if state["venue"] == collector.venue:
                         collector.request_resync(state["instrument_id"], state["recv_ts_ns"])
-        self.alerts, self.violations = self.alerts[-100:], self.violations[-100:]
+        del self.alerts[:-100]
+        del self.violations[:-100]
 
     async def consume(self, raw):
         if self.bootstrap:
             from .kafka import Sender
             if not hasattr(self, "sender"):
                 self.sender = Sender(self.bootstrap)
-            # Producer send is blocking; run it in a worker thread.
             await asyncio.to_thread(self.sender.send, raw.topic, raw.connection_id, canonical(raw.model_dump(mode="json")))
         else:
             self.process(raw)
 
     async def tracked(self):
-        return self.subscriptions.list()
+        version = self.subscriptions.version
+        if version != self._tracked_version:
+            self._tracked = self.subscriptions.list()
+            self._tracked_version = version
+        return self._tracked
 
     async def start(self):
         if self.bootstrap:
@@ -131,20 +138,20 @@ class Runtime:
         finally:
             spool.close()
 
+    def publish_subscriptions(self):
+        from .kafka import Sender
+        store = Subscriptions(self.root / "subscriptions.sqlite")
+        try:
+            store.publish(Sender(self.bootstrap))
+        finally:
+            store.close()
+
     async def sync_subscriptions(self):
-        from .kafka import Sender, latest
-        def publish():
-            store = Subscriptions(self.root / "subscriptions.sqlite")
-            try:
-                store.publish(Sender(self.bootstrap))
-            finally:
-                store.close()
-        await asyncio.to_thread(publish)
+        from .kafka import latest
+        await asyncio.to_thread(self.publish_subscriptions)
         records = await asyncio.to_thread(latest, self.bootstrap, "control.subscriptions")
         self.subscriptions.restore(records)
         resync = await asyncio.to_thread(latest, self.bootstrap, "control.resync")
-        if not hasattr(self, "seen_resync"):
-            self.seen_resync = set()
         for record in resync.values():
             if record["event_id"] in self.seen_resync:
                 continue
@@ -162,35 +169,40 @@ class Runtime:
         from .kafka import consumer, latest, topic_name
         self.states = await asyncio.to_thread(latest, self.bootstrap, "book.state")
         reader = consumer(self.bootstrap, f"pm-dashboard-{uuid.uuid4()}")
-        reader.subscribe([topic_name(t) for t in ("book.history", "alerts.gaps", "dq.violations")])
+        history, gaps = topic_name("book.history"), topic_name("alerts.gaps")
+        reader.subscribe([history, gaps, topic_name("dq.violations")])
         try:
             while not self.stop.is_set():
                 message = await asyncio.to_thread(reader.poll, .5)
                 if message is None or message.error():
                     continue
                 data = json.loads(message.value())
-                if message.topic() == topic_name("book.history"):
+                if message.topic() == history:
                     existing = self.states.get(data["key"])
                     if not existing or (data["epoch"], data["version"]) >= (existing["epoch"], existing["version"]):
                         self.states[data["key"]] = data
-                elif message.topic() == topic_name("alerts.gaps"):
-                    self.alerts = (self.alerts + [data])[-100:]
                 else:
-                    self.violations = (self.violations + [data])[-100:]
+                    recent = self.alerts if message.topic() == gaps else self.violations
+                    recent.append(data)
+                    del recent[:-100]
         finally:
             reader.close()
 
     def snapshot(self):
         tracked = self.subscriptions.list()
         by_key = {f"{m['venue']}:{m['instrument_id']}": m for m in tracked}
-        states = [{**state, "title": by_key.get(key, {}).get("title", "Synthetic rate decision" if
-                   state["data_origin"] == "synthetic" else state["market_id"]),
-                   **{field: by_key.get(key, {})[field] for field in
-                      ("parent_event_id", "event_title", "event_url", "market_label", "market_order", "market_type", "outcome_labels")
-                      if field in by_key.get(key, {})},
-                   "source_url": by_key.get(key, {}).get("source_url")}
-                  for key, state in sorted(self.states.items())
-                  if self.demo or state["data_origin"] != "synthetic"]
+        states = []
+        for key, state in sorted(self.states.items()):
+            synthetic = state["data_origin"] == "synthetic"
+            if synthetic and not self.demo:
+                continue
+            market = by_key.get(key, {})
+            title = "Synthetic rate decision" if synthetic else state["market_id"]
+            metadata = {field: market[field] for field in
+                        ("parent_event_id", "event_title", "event_url", "market_label", "market_order",
+                         "market_type", "outcome_labels") if field in market}
+            states.append({**state, **metadata, "title": market.get("title", title),
+                           "source_url": market.get("source_url")})
         alerts = [alert for alert in self.alerts if self.demo or "synthetic" not in alert["data_origin"]]
         return {"mode": "kafka" if self.bootstrap else "local", "demo": self.demo,
                 "books": states, "tracked": tracked, "alerts": alerts[-30:],
@@ -250,7 +262,8 @@ def make_app(root, demo=False, bootstrap=None, pairs_path="pairs.yml"):
     async def track(body: TrackRequest):
         markets = (await resolve(body))["markets"]
         if body.market_ids is not None:
-            markets = [m for m in markets if m["market_id"] in body.market_ids]
+            selected = set(body.market_ids)
+            markets = [m for m in markets if m["market_id"] in selected]
         elif len({m["market_id"] for m in markets}) > 1 and not body.all_markets:
             raise HTTPException(400, "Select markets from this event, or choose Track all.")
         if not markets:
@@ -259,15 +272,7 @@ def make_app(root, demo=False, bootstrap=None, pairs_path="pairs.yml"):
         try:
             result = runtime.subscriptions.update(markets)
             if runtime.bootstrap:
-                from .kafka import Sender
-                # Use a separate SQLite connection in the publication thread.
-                def publish():
-                    store = Subscriptions(runtime.root / "subscriptions.sqlite")
-                    try:
-                        store.publish(Sender(runtime.bootstrap))
-                    finally:
-                        store.close()
-                await asyncio.to_thread(publish)
+                await asyncio.to_thread(runtime.publish_subscriptions)
             return {"tracked": result}
         except ValueError as error:
             raise HTTPException(400, str(error)) from error
@@ -278,14 +283,7 @@ def make_app(root, demo=False, bootstrap=None, pairs_path="pairs.yml"):
         try:
             result = runtime.subscriptions.remove(identifier)
             if runtime.bootstrap:
-                from .kafka import Sender
-                def publish():
-                    store = Subscriptions(runtime.root / "subscriptions.sqlite")
-                    try:
-                        store.publish(Sender(runtime.bootstrap))
-                    finally:
-                        store.close()
-                await asyncio.to_thread(publish)
+                await asyncio.to_thread(runtime.publish_subscriptions)
             return {"untracked": result}
         except ValueError as error:
             raise HTTPException(404, str(error)) from error
